@@ -2,6 +2,10 @@
 
 Manual fan speed for the **ASUS TUF Gaming F15 FX506HC**, without changing the power profile.
 
+**The usual Linux fan tools do not work on this laptop. This one does.** `asusctl` fan curves, `pwm1_enable` and
+`asus-fan-control` all fail on the FX506HC ([here is why](#why-the-usual-tools-do-not-work-on-this-laptop)). This project gives you
+one simple command, tested on the real hardware, with built-in overheat protection.
+
 ```
 fan            show the current speeds
 fan 60         both fans at 60%
