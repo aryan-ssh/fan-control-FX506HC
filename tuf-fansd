@@ -1,0 +1,470 @@
+#!/usr/bin/python3 -I
+"""tuf-fansd: servicio de control de ventiladores para el ASUS TUF F15 FX506HC.
+
+Es el único programa que habla con el EC (buzón 0x25C/0x25D). El EC no tiene watchdog:
+si nadie lo corrige, deja los ventiladores fijos. Por eso este servicio:
+  - arranca siempre en automático (BIOS) y vuelve a automático al detenerse;
+  - pone ambos ventiladores al 100 % si la CPU o la GPU se calientan demasiado;
+  - vuelve a automático si no puede leer la temperatura de la CPU;
+  - systemd lo vigila (WatchdogSec) y ejecuta "--restore" aunque muera de golpe.
+
+Protocolo del socket (una línea JSON por mensaje):
+  {"cmd": "manual", "cpu": 20-100, "gpu": 20-100, "keep": bool}
+  {"cmd": "curve", "cpu": [5 porcentajes], "gpu": [5 porcentajes], "keep": bool}
+      velocidad a 40, 50, 60, 70 y 80 °C; nunca puede bajar al subir la temperatura
+  {"cmd": "claim", "keep": bool}              hacerse cargo del control sin cambiar la velocidad
+  {"cmd": "auto"}
+  {"cmd": "suspend"} / {"cmd": "resume"}     (solo root; los usa el gancho de suspensión)
+El servicio envía su estado a todos los clientes cada segundo y tras cada orden.
+"""
+import collections
+import fcntl
+import glob
+import grp
+import json
+import os
+import selectors
+import signal
+import socket
+import struct
+import subprocess
+import sys
+import time
+
+SOCKET_PATH = "/run/tuf-fans/sock"
+SOCKET_GROUP = os.environ.get("TUF_FANS_GROUP", "wheel")   # changed from upstream on 2026-12-24: was always "wheel"
+BOARD = "FX506HC"
+
+# En esta placa el firmware nombra los ventiladores al revés: el canal 0 (cpu_fan para el kernel)
+# es el derecho, el de la GPU, y el canal 1 es el izquierdo, el de la CPU. Comprobado a mano.
+GPU_CHANNEL, CPU_CHANNEL = 0, 1
+
+MIN_PCT, MAX_PCT = 20, 100
+CPU_HOT, CPU_CRITICAL, CPU_COOL = 85, 97, 75   # media de 5 s / instantánea / para soltar
+GPU_HOT, GPU_COOL = 82, 72
+CURVE_TEMPS = (40, 50, 60, 70, 80)             # por encima de CPU_HOT manda la protección (100 %)
+CURVE_LAG = 4                                  # °C que debe enfriarse antes de bajar la velocidad
+CURVE_FALL = 2                                 # % por segundo como máximo al bajar
+REASSERT_SECONDS = 10                          # reescribe los valores por si el EC los pierde
+
+
+class EcError(RuntimeError):
+    pass
+
+
+class Ec:
+    """Buzón del EC, idéntico al que usa G-Helper experimental (clase AsusSAIO)."""
+    DATA, CMD, OBF, IBF = 0x25C, 0x25D, 0x01, 0x02
+
+    def __init__(self):
+        self.fd = os.open("/dev/port", os.O_RDWR | os.O_CLOEXEC)
+        try:
+            fcntl.flock(self.fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            raise EcError("otro programa está usando el EC")
+
+    def inb(self, port):
+        return os.pread(self.fd, 1, port)[0]
+
+    def outb(self, port, value):
+        os.pwrite(self.fd, bytes([value]), port)
+
+    def _wait(self, ready, timeout, what):
+        end = time.monotonic() + timeout
+        while True:
+            if ready():
+                return
+            if time.monotonic() > end:
+                raise EcError(what)
+            time.sleep(0.0002)
+
+    def _ibf_clear(self):
+        self._wait(lambda: not self.inb(self.CMD) & self.IBF, 0.2, "el EC no acepta datos")
+
+    def _drained(self):
+        if self.inb(self.CMD) & self.OBF:
+            self.inb(self.DATA)
+            return False
+        return True
+
+    def call(self, data, reply=False):
+        self._wait(self._drained, 0.2, "el EC no vacía su respuesta")
+        for port, value in [(self.CMD, 0xFF), (self.CMD, 0xDD)] + [(self.DATA, b) for b in data]:
+            self._ibf_clear()
+            self.outb(port, value)
+        self._ibf_clear()
+        if reply:
+            self._wait(lambda: self.inb(self.CMD) & self.OBF, 0.05, "el EC no responde")
+            return self.inb(self.DATA)
+
+    def check(self):
+        if self.inb(self.CMD) == 0xFF:
+            raise EcError("no hay buzón en 0x25C/0x25D")
+        temp = self.call([0x02, 0x00, 0x00], reply=True)
+        if not 5 <= temp <= 110:
+            raise EcError(f"respuesta inesperada del EC ({temp} °C)")
+
+    def manual(self, on):
+        self.call([0x82, 0x31, 1 if on else 0])
+
+    def speed(self, fan, pct):
+        self.call([0x82, 0x32, fan])
+        self.call([0x82, 0x35, 255 * pct // 100])
+
+    def release(self):
+        """Devuelve el control a la BIOS, insistiendo."""
+        for attempt in range(5):
+            try:
+                return self.manual(False)
+            except EcError:
+                if attempt == 4:
+                    raise
+                time.sleep(0.1)
+
+
+def read(path):
+    try:
+        with open(path) as f:
+            return f.read().strip()
+    except OSError:
+        return None
+
+
+class Sensors:
+    def __init__(self):
+        self.cpu_path = None
+        self.gpu_dev = next((os.path.dirname(p) for p in glob.glob("/sys/bus/pci/devices/*/vendor")
+                             if read(p) == "0x10de"
+                             and (read(os.path.dirname(p) + "/class") or "").startswith("0x03")), None)
+        self.gpu_temp, self.gpu_proc, self.gpu_started, self.gpu_next = None, None, 0, 0
+
+    def cpu(self):
+        if not self.cpu_path:
+            self.cpu_path = next((d + "/temp1_input" for d in glob.glob("/sys/class/hwmon/hwmon*")
+                                  if read(d + "/name") == "coretemp"), None)
+        value = read(self.cpu_path) if self.cpu_path else None
+        if not value:
+            self.cpu_path = None
+            return None
+        return int(value) / 1000
+
+    def gpu(self, now):
+        """Temperatura de la GPU sin despertarla ni impedir que se duerma."""
+        if self.gpu_proc:
+            if self.gpu_proc.poll() is not None:
+                out = self.gpu_proc.communicate()[0].strip()
+                self.gpu_temp = int(out) if self.gpu_proc.returncode == 0 and out.isdigit() else None
+                self.gpu_proc = None
+                # Fría: se pregunta poco, para dejar que entre en reposo.
+                self.gpu_next = now + (20 if (self.gpu_temp or 0) < 55 else 3)
+            elif now - self.gpu_started > 5:
+                self.gpu_proc.kill()
+        elif not self.gpu_dev or read(self.gpu_dev + "/power/runtime_status") != "active":
+            self.gpu_temp = None
+        elif now >= self.gpu_next:
+            try:
+                self.gpu_proc = subprocess.Popen(
+                    ["/usr/bin/nvidia-smi", "--query-gpu=temperature.gpu", "--format=csv,noheader,nounits"],
+                    stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True)
+                self.gpu_started = now
+            except OSError:
+                self.gpu_next = now + 60
+        return self.gpu_temp
+
+
+class HeatGuard:
+    """Decide cuándo forzar el 100 %."""
+
+    def __init__(self):
+        self.recent = collections.deque(maxlen=5)
+        self.active, self.cool_since = False, None
+
+    def update(self, cpu, gpu, now):
+        self.recent.append(cpu)
+        average = sum(self.recent) / len(self.recent)
+        gpu = gpu or 0
+        if cpu >= CPU_CRITICAL or gpu >= GPU_HOT or (len(self.recent) == 5 and average >= CPU_HOT):
+            self.active, self.cool_since = True, None
+        elif self.active:
+            if average < CPU_COOL and gpu < GPU_COOL:
+                self.cool_since = now if self.cool_since is None else self.cool_since
+                if now - self.cool_since >= 10:
+                    self.active, self.cool_since = False, None
+            else:
+                self.cool_since = None
+        return self.active
+
+
+class CurveFollower:
+    """Convierte temperatura en velocidad: sube enseguida y baja despacio, sin oscilar."""
+
+    def __init__(self):
+        self.temp, self.pct = None, None
+
+    def update(self, temp, curve):
+        self.temp = temp if self.temp is None else min(max(self.temp, temp), temp + CURVE_LAG)
+        want = curve[-1]
+        for i, limit in enumerate(CURVE_TEMPS):
+            if self.temp <= limit:
+                if i == 0:
+                    want = curve[0]
+                else:
+                    share = (self.temp - CURVE_TEMPS[i - 1]) / (limit - CURVE_TEMPS[i - 1])
+                    want = curve[i - 1] + (curve[i] - curve[i - 1]) * share
+                break
+        self.pct = want if self.pct is None else max(want, self.pct - CURVE_FALL)
+        return round(self.pct)
+
+
+class Controller:
+    def __init__(self, ec, sensors):
+        self.ec, self.sensors = ec, sensors
+        self.mode, self.cpu, self.gpu, self.keep, self.owner = "auto", 50, 50, False, None
+        self.suspended, self.message = False, ""
+        self.curves = {"cpu": [25, 35, 50, 70, 90], "gpu": [25, 35, 50, 70, 90]}
+        self._reset()
+        ec.release()
+
+    def _reset(self):
+        self.guard = HeatGuard()
+        self.followers = {"cpu": CurveFollower(), "gpu": CurveFollower()}
+        self.curve_target, self.cpu_temp, self.gpu_temp = None, None, None
+        self.applied, self.last_write, self.misses, self.errors = None, 0, 0, 0
+
+    def set_auto(self, message=""):
+        self.ec.release()
+        self.mode, self.owner, self.message = "auto", None, message
+        self._reset()
+
+    def set_manual(self, cpu, gpu, keep, owner):
+        for value in (cpu, gpu):
+            if type(value) is not int or not MIN_PCT <= value <= MAX_PCT:
+                raise ValueError(f"porcentaje fuera de rango ({MIN_PCT}-{MAX_PCT})")
+        if self.mode == "auto":
+            self._reset()
+        self.mode, self.cpu, self.gpu, self.keep, self.owner = "manual", cpu, gpu, bool(keep), owner
+        self.message = ""
+        self._apply(time.monotonic())
+
+    def set_curve(self, cpu, gpu, keep, owner):
+        for curve in (cpu, gpu):
+            if (type(curve) is not list or len(curve) != len(CURVE_TEMPS)
+                    or any(type(p) is not int or not MIN_PCT <= p <= MAX_PCT for p in curve)
+                    or curve != sorted(curve)):
+                raise ValueError("curva no válida")
+        if self.mode == "auto":
+            self._reset()
+        elif self.mode == "manual":         # parte de la velocidad actual, sin saltos hacia abajo
+            self.followers["cpu"].pct, self.followers["gpu"].pct = self.cpu, self.gpu
+            self.followers["cpu"].temp = self.followers["gpu"].temp = self.curve_target = None
+        self.curves = {"cpu": cpu, "gpu": gpu}
+        self.mode, self.keep, self.owner, self.message = "curve", bool(keep), owner, ""
+        # La velocidad se calcula en el siguiente tick (menos de 1 s), con temperaturas recientes.
+
+    def claim(self, keep, owner):
+        if self.mode != "auto":
+            self.keep, self.owner = bool(keep), owner
+
+    def client_gone(self, client):
+        if self.mode != "auto" and client is self.owner:
+            self.owner = None
+            if not self.keep:
+                self.set_auto()
+
+    def suspend(self):
+        self.suspended = True
+        self.ec.release()
+
+    def resume(self):
+        self.suspended = False
+        self._reset()
+
+    def tick(self, now):
+        if self.mode == "auto" or self.suspended:
+            return
+        self.cpu_temp, self.gpu_temp = self.sensors.cpu(), self.sensors.gpu(now)
+        if self.cpu_temp is None:
+            self.misses += 1
+            if self.misses >= 3:
+                self.set_auto("No se pudo leer la temperatura de la CPU: control devuelto a la BIOS")
+            return
+        self.misses = 0
+        self.guard.update(self.cpu_temp, self.gpu_temp, now)
+        if self.mode == "curve":
+            average = sum(self.guard.recent) / len(self.guard.recent)
+            gpu = average if self.gpu_temp is None else self.gpu_temp     # GPU dormida: sigue a la CPU
+            self.curve_target = (self.followers["cpu"].update(average, self.curves["cpu"]),
+                                 self.followers["gpu"].update(gpu, self.curves["gpu"]))
+        self._apply(now)
+
+    def _apply(self, now):
+        if self.suspended:
+            return
+        if self.guard.active:
+            target = (MAX_PCT, MAX_PCT)
+        elif self.mode == "curve":
+            target = self.curve_target
+        else:
+            target = (self.cpu, self.gpu)
+        if target == self.applied and now - self.last_write < REASSERT_SECONDS:
+            return
+        try:
+            # El EC recuerda el último valor de cada ventilador: siempre se fijan los dos.
+            self.ec.manual(True)
+            self.ec.speed(CPU_CHANNEL, target[0])
+            self.ec.speed(GPU_CHANNEL, target[1])
+            self.applied, self.last_write, self.errors = target, now, 0
+        except EcError:
+            self.applied = None
+            self.errors += 1
+            if self.errors >= 3:
+                raise   # el servicio termina y systemd ejecuta --restore
+
+    def status(self):
+        return {"mode": self.mode, "cpu": self.cpu, "gpu": self.gpu, "keep": self.keep,
+                "curves": self.curves, "applied": self.applied,
+                "cpu_temp": self.cpu_temp, "gpu_temp": self.gpu_temp,
+                "boost": self.mode != "auto" and self.guard.active, "suspended": self.suspended,
+                "message": self.message}
+
+
+class Server:
+    def __init__(self, controller, path=SOCKET_PATH, group=SOCKET_GROUP):
+        self.controller, self.clients, self.running = controller, {}, True
+        self.selector = selectors.DefaultSelector()
+        if os.path.exists(path):
+            os.unlink(path)
+        self.listener = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        self.listener.bind(path)
+        if group:
+            os.chown(path, 0, grp.getgrnam(group).gr_gid)
+        os.chmod(path, 0o660)
+        self.listener.listen(8)
+        self.listener.setblocking(False)
+        self.selector.register(self.listener, selectors.EVENT_READ)
+
+    def broadcast(self):
+        line = json.dumps(self.controller.status()).encode() + b"\n"
+        for client in list(self.clients):
+            if client in self.clients:
+                try:
+                    client.send(line)
+                except OSError:
+                    self.drop(client)
+
+    def drop(self, client):
+        if self.clients.pop(client, None) is None:
+            return
+        self.selector.unregister(client)
+        self.controller.client_gone(client)
+        client.close()
+
+    def handle(self, client, line):
+        c = self.controller
+        try:
+            msg = json.loads(line)
+            cmd = msg.get("cmd")
+            if cmd == "manual":
+                c.set_manual(msg.get("cpu"), msg.get("gpu"), msg.get("keep", False), client)
+            elif cmd == "curve":
+                c.set_curve(msg.get("cpu"), msg.get("gpu"), msg.get("keep", False), client)
+            elif cmd == "claim":
+                c.claim(msg.get("keep", False), client)
+            elif cmd == "auto":
+                c.set_auto()
+            elif cmd in ("suspend", "resume") and self.peer_uid(client) in (0, os.geteuid()):
+                getattr(c, cmd)()
+            else:
+                raise ValueError("orden desconocida o no permitida")
+        except (ValueError, AttributeError) as e:
+            c.message = f"Orden rechazada: {e}"
+
+    @staticmethod
+    def peer_uid(client):
+        return struct.unpack("3i", client.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, 12))[1]
+
+    def receive(self, client):
+        try:
+            data = client.recv(4096)
+        except BlockingIOError:
+            return
+        except OSError:
+            data = b""
+        if not data:
+            return self.drop(client)
+        *lines, rest = (self.clients[client] + data).split(b"\n")
+        if len(rest) > 4096:
+            return self.drop(client)
+        self.clients[client] = rest
+        for line in lines:
+            self.handle(client, line)
+        self.broadcast()
+
+    def run(self, notify=lambda _state: None):
+        notify("READY=1")
+        next_tick = time.monotonic()
+        while self.running:
+            for key, _ in self.selector.select(max(0, next_tick - time.monotonic())):
+                if key.fileobj is self.listener:
+                    client, _ = self.listener.accept()
+                    client.setblocking(False)
+                    self.clients[client] = b""
+                    self.selector.register(client, selectors.EVENT_READ)
+                elif key.fileobj in self.clients:
+                    self.receive(key.fileobj)
+            now = time.monotonic()
+            if now >= next_tick:
+                next_tick = now + 1
+                self.controller.tick(now)
+                self.broadcast()
+                notify("WATCHDOG=1")
+
+
+def sd_notify(state):
+    address = os.environ.get("NOTIFY_SOCKET")
+    if address:
+        with socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM) as s:
+            s.sendto(state.encode(), "\0" + address[1:] if address[0] == "@" else address)
+
+
+def send_command(cmd, path=SOCKET_PATH):
+    """Usado por el gancho de suspensión: envía la orden y espera a que se cumpla."""
+    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s:
+        s.settimeout(4)
+        s.connect(path)
+        s.sendall(json.dumps({"cmd": cmd}).encode() + b"\n")
+        for line in s.makefile():
+            if json.loads(line)["suspended"] == (cmd == "suspend"):
+                return
+
+
+def main():
+    args = sys.argv[1:]
+    if args in (["suspend"], ["resume"]):
+        return send_command(args[0])
+    if (read("/sys/class/dmi/id/board_name") or "") != BOARD:
+        sys.exit(f"Este servicio solo está probado en la placa {BOARD}; no se toca el EC.")
+    ec = Ec()
+    if args == ["--restore"]:
+        ec.release()
+        return print("Control devuelto a la BIOS.")
+    if args:
+        sys.exit("uso: tuf-fansd [--restore | suspend | resume]")
+    ec.check()
+    server = Server(Controller(ec, Sensors()))
+
+    def stop(_signum, _frame):
+        server.running = False
+    signal.signal(signal.SIGTERM, stop)
+    signal.signal(signal.SIGINT, stop)
+    try:
+        server.run(sd_notify)
+    finally:
+        ec.release()
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except (EcError, OSError) as e:
+        sys.exit(f"Error: {e}")

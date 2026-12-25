@@ -1,0 +1,31 @@
+[Unit]
+Description=Control manual de ventiladores ASUS TUF (con vuelta segura a la BIOS)
+StartLimitIntervalSec=60
+StartLimitBurst=3
+
+[Service]
+Type=notify
+ExecStart=/usr/local/lib/tuf-fans/tuf-fansd
+# Se ejecuta siempre al terminar, también si el servicio muere o se cuelga.
+ExecStopPost=/usr/local/lib/tuf-fans/tuf-fansd --restore
+WatchdogSec=10
+Restart=on-failure
+RestartSec=2
+TimeoutStopSec=10
+# Added to upstream on 2026-12-24. Who may set fan speeds; setup.py writes "sudo" here on Debian and Ubuntu.
+Environment=TUF_FANS_GROUP=wheel
+RuntimeDirectory=tuf-fans
+
+CapabilityBoundingSet=CAP_SYS_RAWIO CAP_CHOWN
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateNetwork=yes
+RestrictAddressFamilies=AF_UNIX
+ProtectKernelTunables=yes
+ProtectControlGroups=yes
+RestrictSUIDSGID=yes
+
+[Install]
+WantedBy=multi-user.target

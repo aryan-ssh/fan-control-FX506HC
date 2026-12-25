@@ -1,0 +1,7 @@
+#!/bin/sh
+# Gancho de systemd: automático antes de suspender, valores del usuario al despertar.
+systemctl is-active --quiet tuf-fansd.service || exit 0
+case "$1" in
+    pre)  /usr/local/lib/tuf-fans/tuf-fansd suspend || systemctl stop tuf-fansd.service ;;
+    post) /usr/local/lib/tuf-fans/tuf-fansd resume ;;
+esac
