@@ -10,6 +10,8 @@ fan max        both at 100%
 fan auto       give control back to the BIOS
 ```
 
+<img src="docs/usage.png" width="760" alt="Terminal showing fan, fan 60 40 and fan auto, each with the mode and the current CPU and GPU fan speeds">
+
 Speeds go from 20% to 100% and change gradually, about 5% per second.
 
 > [!WARNING]
@@ -34,6 +36,8 @@ Close games and heavy apps before the last command. It takes about 30 seconds an
 2. reads the temperature and fan speeds from the chip and compares them with what Linux reports;
 3. runs the fans at 100% and then 35%, and puts them back on automatic;
 4. installs the service and the `fan` command **only if all of that worked**.
+
+<img src="docs/setup-checks.png" width="760" alt="Terminal showing the setup checks passing: no BIOS conflict, matching sensor readings, and fans following 100% and 35%">
 
 To update, run `git pull` and then `sudo ./setup.py` again. Your user must be in the `wheel` group (`sudo` on Debian and Ubuntu).
 
